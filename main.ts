@@ -12,6 +12,11 @@
 // saat breakdown 2% di bawah SMA atau trailing stop 5% dari puncak posisi;
 // guard drawdown global 4% atas ekuitas (cermin ledger internal) dengan
 // cooldown 24 jam. Trade minimal: maksimal ~1 buy per aset per 24 jam.
+//
+// Revisi (9 Des 2026): validasi runtime tiap candle — aset harus dikenal,
+// harga open/close harus bilangan positif hingga — plus clamp ukuran trade
+// ke 20–100% (aturan harness). Baris yang gagal validasi dijawab hold
+// tanpa mengubah state. Pada data valid perilaku tidak berubah sedikit pun.
 
 import * as fs from "node:fs";
 
@@ -101,7 +106,7 @@ function applyFills(asset: Asset, openPx: bigint): void {
 let t0: number | null = null;
 
 function decide(line: string): string {
-  const msg = JSON.parse(line) as {
+  let msg: {
     asset: string;
     t: number;
     open: string;
@@ -109,12 +114,35 @@ function decide(line: string): string {
     low: string;
     close: string;
   };
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return '{"action":"hold"}';
+  }
+  // Validasi runtime: hanya candle yang dikenal dan bernilai hingga yang
+  // diproses. Aset tak dikenal, timestamp tak-hingga, atau harga
+  // open/close nol-negatif / tak-ter-parse dijawab hold TANPA mengubah
+  // state — data dev yang valid tidak terpengaruh sama sekali.
+  if (!ASSETS.includes(msg.asset as Asset)) return '{"action":"hold"}';
+  if (typeof msg.t !== "number" || !Number.isFinite(msg.t)) {
+    return '{"action":"hold"}';
+  }
+  let close: bigint;
+  let openPx: bigint;
+  try {
+    close = BigInt(msg.close);
+    openPx = BigInt(msg.open);
+  } catch {
+    return '{"action":"hold"}';
+  }
+  if (close <= 0n || openPx <= 0n) return '{"action":"hold"}';
   const asset = msg.asset as Asset;
   const st = state.get(asset)!;
-  const close = BigInt(msg.close);
-  const openPx = BigInt(msg.open);
   if (t0 === null) t0 = msg.t;
   const step = Math.floor((msg.t - t0) / STEP_MS);
+  // Ukuran trade dijaga dalam 20–100% (aturan harness). BUY_PCT=33 sudah
+  // di dalam rentang, jadi clamp ini no-op pada data valid — pengaman saja.
+  const buyPct = Math.min(100, Math.max(20, BUY_PCT));
 
   // 1. Fill malas untuk aset ini pada open candle ini.
   applyFills(asset, openPx);
@@ -166,7 +194,7 @@ function decide(line: string): string {
         smaSum !== null &&
         close * BigInt(Math.min(SMA_N, w)) * 100n <= smaSum * 101n;
       if (crossUp || firstAbove || pullback) {
-        action = `{"action":"buy","pct":${BUY_PCT}}`;
+        action = `{"action":"buy","pct":${buyPct}}`;
         st.pos = true;
         st.peak = close;
         st.lastBuy = step;
@@ -178,7 +206,7 @@ function decide(line: string): string {
   // 5. Cerminkan keputusan (aturan penolakan yang sama dengan harness).
   //    Bila cermin menolak, keputusan dibatalkan menjadi hold.
   if (action.startsWith('{"action":"buy"')) {
-    const want = (eq * BigInt(BUY_PCT)) / 100n;
+    const want = (eq * BigInt(buyPct)) / 100n;
     const waiting = mPending.reduce(
       (s, p) => (p.side === "buy" ? s + p.amount : s),
       0n,
